@@ -184,14 +184,21 @@ function collideWorld(o, r, rects = buildings) {
 // ---------- Entrada ----------
 const keys = {};
 let enterPressed = false;
-let state = "menu"; // "menu" ou "playing"
+let state = "menu"; // "menu", "playing" ou "map"
 
 window.addEventListener("keydown", (e) => {
-  if (state !== "playing") return; // no menu, quem cuida das teclas é a parte do menu
-  if (e.code === "Escape") { openMenu(); return; }
+  if (state === "menu") return; // no menu, quem cuida das teclas é a parte do menu
+  if (e.code === "Escape") {
+    if (!e.repeat) { if (state === "map") closeMap(); else openMenu(); }
+    return;
+  }
+  if (e.code === "KeyM") {
+    if (!e.repeat) { if (state === "map") closeMap(); else openMap(); }
+    return;
+  }
   const block = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"];
   if (block.includes(e.code)) e.preventDefault();
-  if (e.code === "KeyE" && !e.repeat) enterPressed = true;
+  if (e.code === "KeyE" && !e.repeat && state === "playing") enterPressed = true;
   keys[e.code] = true;
 });
 window.addEventListener("keyup", (e) => { keys[e.code] = false; });
@@ -231,7 +238,7 @@ const CAR = {
   brake: 8.5,                          // m/s² (freio)
   handbrake: 6.5,                      // m/s² (freio de mão)
   reverseAccel: 3.0, reverseMax: 8,    // ré: m/s²  e  m/s (~29 km/h)
-  maxLat: 9,                           // aceleração lateral máxima nas curvas (m/s²)
+  maxLat: 22,                          // aderência lateral (m/s²): maior = carro mais ágil nas curvas
   maxSteer: 0.6                        // esterço máximo das rodas (rad)
 };
 
@@ -445,7 +452,7 @@ function drivePhysics(c, dt, input) {
   v = clamp(v, -CAR.reverseMax, 60);
 
   // --- direção (modelo de bicicleta: curva depende da velocidade) ---
-  c.steer += (input.steer - c.steer) * Math.min(1, dt * 7); // volante gira suave
+  c.steer += (input.steer - c.steer) * Math.min(1, dt * 12); // volante responde rápido
   const vAbs = Math.abs(v);
   const maxDelta = Math.min(CAR.maxSteer,
     Math.atan((CAR.maxLat * CAR.wheelbase) / Math.max(vAbs * vAbs, 0.01)));
@@ -577,6 +584,164 @@ function updateCarCollisions() {
   }
 }
 
+// ---------- Destino, rota (GPS) e aviso de chegada ----------
+const ARRIVE_R = 45;     // distância (px) para considerar que chegou
+const TOAST_TIME = 4;    // segundos que o aviso fica na tela
+let waypoint = null;     // {x, y} ou null
+let route = [];          // pontos [{x, y}] do jogador até o destino
+let routeTimer = 0;
+let toast = null;        // {text, t}
+
+const roadPos = (k) => k * CELL + ROAD / 2; // centro da rua k (0 a GRID-1)
+
+// Se o ponto cair dentro de um prédio, leva para a calçada mais próxima (lado que tem rua)
+function snapWalkable(x, y) {
+  x = clamp(x, 2, WORLD - 2);
+  y = clamp(y, 2, WORLD - 2);
+  for (const b of buildings) {
+    if (x > b.x && x < b.x + b.w && y > b.y && y < b.y + b.h) {
+      const bi = Math.round((b.block.x - ROAD) / CELL);
+      const bj = Math.round((b.block.y - ROAD) / CELL);
+      const opts = [
+        { d: x - b.x, x: b.x - INSET / 2, y },
+        { d: y - b.y, x, y: b.y - INSET / 2 }
+      ];
+      if (bi < GRID - 1) opts.push({ d: b.x + b.w - x, x: b.x + b.w + INSET / 2, y });
+      if (bj < GRID - 1) opts.push({ d: b.y + b.h - y, x, y: b.y + b.h + INSET / 2 });
+      opts.sort((p, q) => p.d - q.d);
+      return { x: opts[0].x, y: opts[0].y };
+    }
+  }
+  return { x, y };
+}
+
+// Ponto mais próximo sobre o eixo das ruas
+function snapRoad(x, y) {
+  const j = clamp(Math.round((y - ROAD / 2) / CELL), 0, GRID - 1);
+  const i = clamp(Math.round((x - ROAD / 2) / CELL), 0, GRID - 1);
+  const lo = roadPos(0), hi = roadPos(GRID - 1);
+  if (Math.abs(y - roadPos(j)) <= Math.abs(x - roadPos(i))) {
+    const t = clamp(x, lo, hi);
+    return { orient: "h", idx: j, t, x: t, y: roadPos(j) };
+  }
+  const t = clamp(y, lo, hi);
+  return { orient: "v", idx: i, t, x: roadPos(i), y: t };
+}
+
+// Menor caminho pelas ruas (Dijkstra nos cruzamentos). Devolve a lista de pontos.
+function findRoute(sx, sy, dx, dy) {
+  const A = snapRoad(sx, sy);
+  const B = snapRoad(dx, dy);
+  const N = GRID * GRID, S = N, E = N + 1;
+  const id = (i, j) => j * GRID + i;
+  const adj = [];
+  for (let n = 0; n < N + 2; n++) adj.push([]);
+  const link = (a, b, w) => {
+    w = Math.max(0, w);
+    adj[a].push([b, w]);
+    adj[b].push([a, w]);
+  };
+  for (let j = 0; j < GRID; j++) {
+    for (let i = 0; i < GRID; i++) {
+      if (i < GRID - 1) link(id(i, j), id(i + 1, j), CELL);
+      if (j < GRID - 1) link(id(i, j), id(i, j + 1), CELL);
+    }
+  }
+  // liga início e fim aos dois cruzamentos do trecho de rua onde estão
+  const attach = (node, sn) => {
+    const seg = clamp(Math.floor((sn.t - roadPos(0)) / CELL), 0, GRID - 2);
+    const base = roadPos(seg);
+    const n0 = sn.orient === "h" ? id(seg, sn.idx) : id(sn.idx, seg);
+    const n1 = sn.orient === "h" ? id(seg + 1, sn.idx) : id(sn.idx, seg + 1);
+    link(node, n0, sn.t - base);
+    link(node, n1, base + CELL - sn.t);
+    return seg;
+  };
+  const segA = attach(S, A);
+  const segB = attach(E, B);
+  if (A.orient === B.orient && A.idx === B.idx && segA === segB) {
+    link(S, E, Math.abs(A.t - B.t)); // mesmo trecho de rua: vai direto
+  }
+
+  const distv = new Array(N + 2).fill(Infinity);
+  const prev = new Array(N + 2).fill(-1);
+  const done = new Array(N + 2).fill(false);
+  distv[S] = 0;
+  for (let k = 0; k < N + 2; k++) {
+    let u = -1, best = Infinity;
+    for (let n = 0; n < N + 2; n++) {
+      if (!done[n] && distv[n] < best) { best = distv[n]; u = n; }
+    }
+    if (u === -1 || u === E) break;
+    done[u] = true;
+    for (const [v, w] of adj[u]) {
+      if (distv[u] + w < distv[v]) { distv[v] = distv[u] + w; prev[v] = u; }
+    }
+  }
+
+  const nodes = [];
+  for (let n = E; n !== -1; n = prev[n]) nodes.push(n);
+  nodes.reverse();
+  if (nodes[0] !== S) return [{ x: sx, y: sy }, { x: dx, y: dy }]; // não deve acontecer
+
+  const pts = [{ x: sx, y: sy }];
+  for (const n of nodes) {
+    if (n === S) pts.push({ x: A.x, y: A.y });
+    else if (n === E) pts.push({ x: B.x, y: B.y });
+    else pts.push({ x: roadPos(n % GRID), y: roadPos(Math.floor(n / GRID)) });
+  }
+  pts.push({ x: dx, y: dy });
+
+  const out = [pts[0]];
+  for (let k = 1; k < pts.length; k++) {
+    const q = out[out.length - 1];
+    if (dist(q.x, q.y, pts[k].x, pts[k].y) > 0.5) out.push(pts[k]);
+  }
+  return out;
+}
+
+function routeLength() {
+  let len = 0;
+  for (let k = 1; k < route.length; k++) {
+    len += dist(route[k - 1].x, route[k - 1].y, route[k].x, route[k].y);
+  }
+  return len;
+}
+
+function recomputeRoute() {
+  route = waypoint ? findRoute(player.x, player.y, waypoint.x, waypoint.y) : [];
+}
+
+function setWaypoint(wx, wy) {
+  if (wx < 0 || wx > WORLD || wy < 0 || wy > WORLD) return; // clique fora do mapa
+  waypoint = snapWalkable(wx, wy);
+  routeTimer = 0.25;
+  recomputeRoute();
+}
+
+function clearWaypoint() {
+  waypoint = null;
+  route = [];
+}
+
+function updateNavigation(dt) {
+  if (toast) {
+    toast.t -= dt;
+    if (toast.t <= 0) toast = null;
+  }
+  if (!waypoint) return;
+  if (dist(player.x, player.y, waypoint.x, waypoint.y) < ARRIVE_R) {
+    clearWaypoint();
+    toast = { text: "Você chegou ao seu destino", t: TOAST_TIME };
+    return;
+  }
+  routeTimer -= dt;
+  if (routeTimer <= 0) {
+    recomputeRoute(); // a rota se refaz sozinha se você pegar outro caminho
+    routeTimer = 0.25;
+  }
+}
+
 function update(dt) {
   if (enterPressed) { tryEnterExit(); enterPressed = false; }
 
@@ -586,6 +751,7 @@ function update(dt) {
   }
   updateCarCollisions();
   updatePeds(dt);
+  updateNavigation(dt);
 }
 
 // ---------- Desenho: prédios ----------
@@ -922,6 +1088,87 @@ function drawCar(c) {
   ctx.restore();
 }
 
+// ---------- Desenho: peças do mapa ----------
+// Ruas claras e quarteirões escuros (só os que cruzam o retângulo informado)
+function drawCityMap(x0, y0, x1, y1) {
+  ctx.fillStyle = "#cfd6de";
+  ctx.fillRect(0, 0, WORLD, WORLD);
+  for (const b of buildings) {
+    const bl = b.block;
+    if (bl.x > x1 || bl.x + bl.w < x0 || bl.y > y1 || bl.y + bl.h < y0) continue;
+    rr(bl.x, bl.y, bl.w, bl.h, 16);
+    ctx.fillStyle = "#5b6874";
+    ctx.fill();
+    rr(b.x, b.y, b.w, b.h, 8);
+    ctx.fillStyle = "#4a5660";
+    ctx.fill();
+  }
+}
+
+// Seta do jogador (aponta para onde ele está virado)
+function drawArrow(x, y, angle, k) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  ctx.beginPath();
+  ctx.moveTo(9.5 * k, 0);
+  ctx.lineTo(-7 * k, -6.5 * k);
+  ctx.lineTo(-3.5 * k, 0);
+  ctx.lineTo(-7 * k, 6.5 * k);
+  ctx.closePath();
+  ctx.fillStyle = "#f2c230";
+  ctx.fill();
+  ctx.lineJoin = "round";
+  ctx.lineWidth = 1.6;
+  ctx.strokeStyle = "#0b0e13";
+  ctx.stroke();
+  ctx.restore();
+}
+
+// Pino de destino: a ponta fica em (x, y)
+function drawPin(x, y, r) {
+  const cy = y - r * 1.9;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x - r * 0.85, cy + r * 0.55);
+  ctx.lineTo(x + r * 0.85, cy + r * 0.55);
+  ctx.closePath();
+  ctx.moveTo(x + r, cy);
+  ctx.arc(x, cy, r, 0, TAU);
+  ctx.lineJoin = "round";
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = "#0b0e13";
+  ctx.stroke();
+  ctx.fillStyle = "#ff3d8b";
+  ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath();
+  ctx.arc(x, cy, r * 0.4, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+}
+
+// Linha da rota (toScreen converte ponto do mundo em ponto da tela)
+function strokeRoute(toScreen, lineW) {
+  if (route.length < 2) return;
+  ctx.save();
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  for (let k = 0; k < route.length; k++) {
+    const q = toScreen(route[k].x, route[k].y);
+    if (k === 0) ctx.moveTo(q.x, q.y); else ctx.lineTo(q.x, q.y);
+  }
+  ctx.strokeStyle = "#0b0e13";
+  ctx.lineWidth = lineW + 3;
+  ctx.stroke();
+  ctx.strokeStyle = "#ff3d8b";
+  ctx.lineWidth = lineW;
+  ctx.stroke();
+  ctx.restore();
+}
+
 // ---------- Desenho: minimapa (estilo GTA, canto inferior esquerdo) ----------
 function drawMinimap() {
   const size = clamp(Math.min(W, H) * 0.3, 120, 200); // diâmetro
@@ -955,24 +1202,12 @@ function drawMinimap() {
   ctx.fillStyle = "#0b0e13"; // fora do mapa
   ctx.fillRect(cx - r, cy - r, size, size);
 
-  // ruas claras e quarteirões escuros, centrados no jogador
+  // cidade centrada no jogador
   ctx.save();
   ctx.translate(cx, cy);
   ctx.scale(s, s);
   ctx.translate(-player.x, -player.y);
-  ctx.fillStyle = "#cfd6de";
-  ctx.fillRect(0, 0, WORLD, WORLD);
-  for (const b of buildings) {
-    const bl = b.block;
-    if (Math.abs(bl.x + bl.w / 2 - player.x) > RANGE + 110 ||
-        Math.abs(bl.y + bl.h / 2 - player.y) > RANGE + 110) continue;
-    rr(bl.x, bl.y, bl.w, bl.h, 16);
-    ctx.fillStyle = "#5b6874";
-    ctx.fill();
-    rr(b.x, b.y, b.w, b.h, 8);
-    ctx.fillStyle = "#4a5660";
-    ctx.fill();
-  }
+  drawCityMap(player.x - RANGE, player.y - RANGE, player.x + RANGE, player.y + RANGE);
   ctx.restore();
 
   // carros próximos
@@ -990,23 +1225,19 @@ function drawMinimap() {
     ctx.stroke();
   }
 
-  // seta do jogador (aponta para onde você está virado)
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(player.angle);
-  ctx.beginPath();
-  ctx.moveTo(9.5, 0);
-  ctx.lineTo(-7, -6.5);
-  ctx.lineTo(-3.5, 0);
-  ctx.lineTo(-7, 6.5);
-  ctx.closePath();
-  ctx.fillStyle = "#f2c230";
-  ctx.fill();
-  ctx.lineJoin = "round";
-  ctx.lineWidth = 1.6;
-  ctx.strokeStyle = "#0b0e13";
-  ctx.stroke();
-  ctx.restore();
+  // rota até o destino (aparece só aqui e no mapa grande, nunca no mundo do jogo)
+  strokeRoute((x, y) => ({ x: cx + (x - player.x) * s, y: cy + (y - player.y) * s }), 3);
+
+  // destino: pino se estiver dentro do círculo, senão uma seta na borda
+  let edgeAngle = null;
+  if (waypoint) {
+    const dxw = (waypoint.x - player.x) * s;
+    const dyw = (waypoint.y - player.y) * s;
+    if (Math.hypot(dxw, dyw) <= r - 14) drawPin(cx + dxw, cy + dyw, 6);
+    else edgeAngle = Math.atan2(dyw, dxw);
+  }
+
+  drawArrow(cx, cy, player.angle, 1);
 
   // escurece as bordas (profundidade)
   const g = ctx.createRadialGradient(cx, cy, r * 0.62, cx, cy, r);
@@ -1041,6 +1272,25 @@ function drawMinimap() {
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillText("N", cx, cy - r - 1.5);
+
+  // seta na borda apontando para o destino que está fora do minimapa
+  if (edgeAngle !== null) {
+    ctx.save();
+    ctx.translate(cx + Math.cos(edgeAngle) * (r + 2), cy + Math.sin(edgeAngle) * (r + 2));
+    ctx.rotate(edgeAngle);
+    ctx.beginPath();
+    ctx.moveTo(8, 0);
+    ctx.lineTo(-5, -7);
+    ctx.lineTo(-5, 7);
+    ctx.closePath();
+    ctx.fillStyle = "#ff3d8b";
+    ctx.fill();
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "#0b0e13";
+    ctx.stroke();
+    ctx.restore();
+  }
 
   ctx.restore();
 }
@@ -1095,6 +1345,30 @@ function drawSpeedometer() {
   }
 }
 
+function drawToast() {
+  if (!toast) return;
+  const age = TOAST_TIME - toast.t;
+  const alpha = clamp(Math.min(age / 0.25, toast.t / 0.6), 0, 1); // aparece e some suave
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.font = uiFont(600, 20);
+  const tw = ctx.measureText(toast.text).width;
+  const w = tw + 62, h = 40;
+  const x = (W - w) / 2, y = 18;
+  rr(x, y, w, h, 20);
+  ctx.fillStyle = "rgba(10,13,20,0.82)";
+  ctx.fill();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(255,255,255,0.14)";
+  ctx.stroke();
+  drawPin(x + 25, y + h / 2 + 8, 6);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#eef0f7";
+  ctx.fillText(toast.text, x + 44, y + h / 2 + 1);
+  ctx.restore();
+}
+
 function drawHUD() {
   ctx.save();
   const px = 16, py = 16, pw = 236, ph = 58;
@@ -1118,6 +1392,7 @@ function drawHUD() {
   ctx.fillText(String(kills), px + 128, py + 48);
 
   if (player.car) drawSpeedometer();
+  drawToast();
   ctx.restore();
 }
 
@@ -1160,6 +1435,177 @@ function render() {
   drawHUD();
 }
 
+// ---------- Mapa grande (tecla M) ----------
+const MAP_MAX_SCALE = 1.8;
+const mapView = { s: 1, cx: WORLD / 2, cy: WORLD / 2 }; // s = zoom; (cx, cy) = ponto do mundo no centro da tela
+let mapDrag = null; // {sx, sy, lx, ly, moved} enquanto o botão esquerdo está apertado
+
+const mapFitScale = () => Math.min(W, H) * 0.9 / WORLD; // mapa inteiro cabendo na tela
+
+function clampMapView() {
+  mapView.s = clamp(mapView.s, mapFitScale(), MAP_MAX_SCALE);
+  const sc = mapView.s;
+  if (WORLD * sc <= W) mapView.cx = WORLD / 2;
+  else mapView.cx = clamp(mapView.cx, W / (2 * sc), WORLD - W / (2 * sc));
+  if (WORLD * sc <= H) mapView.cy = WORLD / 2;
+  else mapView.cy = clamp(mapView.cy, H / (2 * sc), WORLD - H / (2 * sc));
+}
+
+function screenToWorld(mx, my) {
+  return {
+    x: (mx - W / 2) / mapView.s + mapView.cx,
+    y: (my - H / 2) / mapView.s + mapView.cy
+  };
+}
+
+function openMap() {
+  state = "map"; // o jogo fica pausado enquanto o mapa está aberto
+  mapView.s = mapFitScale();
+  mapView.cx = WORLD / 2;
+  mapView.cy = WORLD / 2;
+  mapDrag = null;
+  clampMapView();
+  canvas.style.cursor = "crosshair";
+}
+
+function closeMap() {
+  state = "playing";
+  mapDrag = null;
+  canvas.style.cursor = "";
+}
+
+function formatDistance(px) {
+  const m = px / PX_PER_M;
+  if (m >= 1000) return (m / 1000).toFixed(1).replace(".", ",") + " km";
+  if (m < 100) return Math.round(m) + " m";
+  return Math.round(m / 10) * 10 + " m";
+}
+
+function drawMapTitle() {
+  const hasDest = !!waypoint && route.length > 1;
+  const label = hasDest ? "Destino a " + formatDistance(routeLength()) : "";
+  ctx.save();
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.font = uiFont(700, 26);
+  const w1 = ctx.measureText("Mapa").width;
+  ctx.font = uiFont(500, 20);
+  const w2 = hasDest ? ctx.measureText(label).width : 0;
+  const pw = 32 + w1 + (hasDest ? 24 + w2 : 0);
+  rr(16, 16, pw, 44, 12);
+  ctx.fillStyle = "rgba(10,13,20,0.78)";
+  ctx.fill();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(255,255,255,0.12)";
+  ctx.stroke();
+  ctx.font = uiFont(700, 26);
+  ctx.fillStyle = "#f2c230";
+  ctx.fillText("Mapa", 32, 39);
+  if (hasDest) {
+    ctx.font = uiFont(500, 20);
+    ctx.fillStyle = "#eef0f7";
+    ctx.fillText(label, 32 + w1 + 24, 39);
+  }
+  ctx.restore();
+}
+
+function renderMap() {
+  clampMapView();
+  const sc = mapView.s;
+  const toS = (x, y) => ({ x: (x - mapView.cx) * sc + W / 2, y: (y - mapView.cy) * sc + H / 2 });
+
+  ctx.fillStyle = "#0b0e13";
+  ctx.fillRect(0, 0, W, H);
+
+  // cidade
+  ctx.save();
+  ctx.translate(W / 2, H / 2);
+  ctx.scale(sc, sc);
+  ctx.translate(-mapView.cx, -mapView.cy);
+  drawCityMap(mapView.cx - W / (2 * sc), mapView.cy - H / (2 * sc),
+              mapView.cx + W / (2 * sc), mapView.cy + H / (2 * sc));
+  ctx.restore();
+
+  // moldura do mundo
+  const tl = toS(0, 0);
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = "rgba(238,240,247,0.35)";
+  ctx.strokeRect(tl.x, tl.y, WORLD * sc, WORLD * sc);
+
+  // carros
+  ctx.fillStyle = "#1f3a5f";
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 1;
+  for (const c of cars) {
+    if (c === player.car) continue;
+    const q = toS(c.x, c.y);
+    if (q.x < -10 || q.x > W + 10 || q.y < -10 || q.y > H + 10) continue;
+    ctx.beginPath();
+    ctx.arc(q.x, q.y, 3, 0, TAU);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // rota, destino e jogador
+  strokeRoute(toS, 4);
+  if (waypoint) {
+    const q = toS(waypoint.x, waypoint.y);
+    drawPin(q.x, q.y, 9);
+  }
+  const pq = toS(player.x, player.y);
+  drawArrow(pq.x, pq.y, player.angle, 1.4);
+
+  drawMapTitle();
+}
+
+// scroll = zoom no ponto onde está o mouse
+canvas.addEventListener("wheel", (e) => {
+  if (state !== "map") return;
+  e.preventDefault();
+  const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+  const before = screenToWorld(e.clientX, e.clientY);
+  mapView.s = clamp(mapView.s * Math.exp(-dy * 0.0015), mapFitScale(), MAP_MAX_SCALE);
+  mapView.cx = before.x - (e.clientX - W / 2) / mapView.s;
+  mapView.cy = before.y - (e.clientY - H / 2) / mapView.s;
+  clampMapView();
+}, { passive: false });
+
+// botão esquerdo: arrastar move o mapa; clique sem arrastar marca o destino
+canvas.addEventListener("mousedown", (e) => {
+  if (state !== "map" || e.button !== 0) return;
+  mapDrag = { sx: e.clientX, sy: e.clientY, lx: e.clientX, ly: e.clientY, moved: false };
+});
+window.addEventListener("mousemove", (e) => {
+  if (state !== "map" || !mapDrag) return;
+  if (!mapDrag.moved && Math.hypot(e.clientX - mapDrag.sx, e.clientY - mapDrag.sy) > 5) {
+    mapDrag.moved = true;
+    canvas.style.cursor = "grabbing";
+  }
+  if (mapDrag.moved) {
+    mapView.cx -= (e.clientX - mapDrag.lx) / mapView.s;
+    mapView.cy -= (e.clientY - mapDrag.ly) / mapView.s;
+    clampMapView();
+  }
+  mapDrag.lx = e.clientX;
+  mapDrag.ly = e.clientY;
+});
+window.addEventListener("mouseup", (e) => {
+  if (state !== "map" || !mapDrag || e.button !== 0) return;
+  const d = mapDrag;
+  mapDrag = null;
+  canvas.style.cursor = "crosshair";
+  if (!d.moved) {
+    const w = screenToWorld(e.clientX, e.clientY);
+    setWaypoint(w.x, w.y);
+  }
+});
+// botão direito: remove o destino
+canvas.addEventListener("contextmenu", (e) => {
+  if (state !== "map") return;
+  e.preventDefault();
+  clearWaypoint();
+});
+
 // ---------- Loop principal ----------
 let last = performance.now();
 function loop(now) {
@@ -1168,6 +1614,8 @@ function loop(now) {
   if (state === "playing") {
     update(dt);
     render();
+  } else if (state === "map") {
+    renderMap();
   }
   requestAnimationFrame(loop);
 }
