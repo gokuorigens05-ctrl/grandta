@@ -15,6 +15,14 @@ Abra o `index.html` no navegador, clique em **Jogar** e atropele pedestres para 
 
 No menu, você também pode usar as setas ↑ ↓ e Enter.
 
+## O que tem no jogo
+
+- Cidade com prédios detalhados (telhados com ar-condicionado, claraboias e caixas d'água), calçadas, árvores e faixas de pedestres
+- Pedestres e personagem com animação de caminhada
+- Carros com vidros, faróis, lanternas que acendem ao frear e rodas da frente que viram com o volante
+- Física de carro realista: câmbio automático de 5 marchas, 0 a 100 km/h em cerca de 8 s, velocidade máxima de 175 km/h, frenagem de 100 a 0 em cerca de 45 m e curvas que dependem da velocidade
+- Minimapa circular no canto inferior esquerdo e painel de velocidade, marcha e giro do motor no canto inferior direito
+
 ## Arquivos
 
 | Arquivo | Para que serve |
